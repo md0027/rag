@@ -1,0 +1,92 @@
+services:
+  # ─────────────────────────────────────────────────
+  # PostgreSQL 16 with pgvector extension
+  # NFR-011 / NFR-012: port 5432 is intentionally NOT
+  # published to the host — internal Docker network only.
+  # ─────────────────────────────────────────────────
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-radiology_rag}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    volumes:
+      # Named volume for data persistence across container restarts
+      - postgres_data:/var/lib/postgresql/data
+      # init_db.sql is executed automatically on first volume mount
+      - ./init_db.sql:/docker-entrypoint-initdb.d/init_db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d radiology_rag"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - rag_network
+    # No `ports:` entry — 5432 is accessible only within rag_network (NFR-011)
+
+  # ─────────────────────────────────────────────────
+  # FastAPI backend (Python 3.11)
+  # ─────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@postgres:5432/radiology_rag}
+      SQLITE_PATH: ${SQLITE_PATH:-data/ingestion_state.db}
+      ALLOWED_BASE_PATH: ${ALLOWED_BASE_PATH:-/home}
+    env_file:
+      - .env
+    volumes:
+      # Mount host data directory so extracted images persist outside the container
+      - ./data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+    networks:
+      - rag_network
+
+  # ─────────────────────────────────────────────────
+  # React 18 + Vite frontend (Node 20)
+  # ─────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - rag_network
+
+# ─────────────────────────────────────────────────
+# Named volumes
+# ─────────────────────────────────────────────────
+volumes:
+  postgres_data:
+    driver: local
+
+# ─────────────────────────────────────────────────
+# Internal bridge network (TR-013 / NFR-011)
+# All inter-service traffic stays within this network.
+# ─────────────────────────────────────────────────
+networks:
+  rag_network:
+    driver: bridge

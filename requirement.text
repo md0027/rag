@@ -1,0 +1,274 @@
+
+Role & goal
+You are a senior full-stack developer specialising in large-scale medical AI.
+
+Build me a complete, production-ready MULTIMODAL RAG system for radiologist study notes at GB scale.
+
+MY DATA:
+- Multiple separate note folders, each 300MB or larger
+- Total data: potentially several gigabytes
+- Each folder = a different subject/rotation (e.g. Chest, Neuro, MSK, Abdomen)
+- Contents: PDFs with embedded X-rays, CT scans, MRI images + written findings
+
+HARD REQUIREMENTS:
+- React 18 frontend — plain JavaScript only (.jsx and .js files)
+- NO TypeScript anywhere — no .ts, no .tsx, no tsconfig.json, no @types/*
+- FastAPI Python backend
+- pgvector (PostgreSQL) as the primary vector database — NOT ChromaDB alone
+  (ChromaDB cannot reliably handle multi-GB corpora at production scale)
+- Parallel multi-threaded ingestion — process multiple folders simultaneously
+- Resume-safe ingestion — if interrupted, restart from where it stopped
+- Per-folder collections — each subject folder indexed separately, searchable together or individually
+- All data stays 100% local
+AI backend — Claude API
+LLM: Claude API — claude-haiku-4-5-20251001 (cheapest, vision-capable)
+     Upgrade path: claude-sonnet-4-20250514 for complex queries
+SDK: anthropic Python SDK
+Vision: images sent as base64 in messages array
+Cost optimisation:
+  - Enable prompt_caching on system prompt (90% discount on repeated calls)
+  - Use batch ingestion where possible
+  - Only send top-3 images per query (not all retrieved images)
+
+config.py:
+  AI_PROVIDER = "claude"
+  CLAUDE_MODEL = "claude-haiku-4-5-20251001"
+  MAX_IMAGES_PER_QUERY = 3
+Tech stack
+FRONTEND — React 18, plain JavaScript, no TypeScript:
+- Vite + React 18 — all files .js / .jsx only
+- Tailwind CSS v3
+- shadcn/ui (JS version) — UI components
+- TanStack Query v5 — API data fetching
+- Zustand — global state (chat, provider, active folders, progress)
+- axios — HTTP client
+- react-markdown — render AI responses
+- EventSource — consume SSE streaming from FastAPI
+
+BACKEND — Python:
+- FastAPI + Uvicorn
+- PostgreSQL + pgvector extension — primary vector store
+  → handles millions of vectors, HNSW indexing, fast ANN search
+  → one table per subject folder (e.g. chest_vectors, neuro_vectors)
+  → unified search across all tables via UNION queries
+- ChromaDB — lightweight fallback / local dev only (optional)
+- PyMuPDF (fitz) — PDF text + image extraction
+- python-docx — Word document parsing
+- pytesseract + Tesseract — OCR for scanned pages
+- Pillow — image resize, format conversion
+- sentence-transformers: "pritamdeka/S-PubMedBert-MS-MARCO"
+  → biomedical text embeddings, free, runs locally
+- open_clip BiomedCLIP — medical image embeddings, free, runs locally
+- concurrent.futures ThreadPoolExecutor — parallel folder ingestion
+- SQLite — ingestion state tracker (which files done, which pending)
+- Redis (optional) — job queue for very large ingestion batches
+
+INFRA:
+- Docker + docker-compose
+  services: postgres (with pgvector), backend, frontend
+- .env for all secrets
+- CORS configured for React dev server
+Project structure
+radiology_rag/
+├── frontend/                            ← React app — JS only
+│   ├── src/
+│   │   ├── components/
+│   │   │   ├── ChatPanel.jsx
+│   │   │   ├── MessageBubble.jsx        ← markdown + citation badges
+│   │   │   ├── SourceSidebar.jsx        ← chunks + image thumbnails
+│   │   │   ├── ImageViewer.jsx          ← fullscreen lightbox
+│   │   │   ├── FolderManager.jsx        ← list folders, add/remove, per-folder stats
+│   │   │   ├── FolderSelector.jsx       ← search all folders OR pick specific ones
+│   │   │   ├── IngestionDashboard.jsx   ← live progress per folder, ETA, errors
+│   │   │   ├── ProviderSelector.jsx     ← Claude / Ollama / Gemini switcher
+│   │   │   └── ModalityFilter.jsx       ← text / images / both
+│   │   ├── hooks/
+│   │   │   ├── useChat.js
+│   │   │   ├── useIngest.js             ← trigger ingestion, poll per-folder status
+│   │   │   └── useFolders.js            ← list registered folders + stats
+│   │   ├── store/
+│   │   │   └── appStore.js              ← Zustand
+│   │   ├── api/
+│   │   │   └── client.js
+│   │   ├── App.jsx
+│   │   └── main.jsx
+│   ├── package.json                     ← NO typescript or @types packages
+│   ├── vite.config.js
+│   └── tailwind.config.js
+│
+├── backend/
+│   ├── ingest/
+│   │   ├── folder_scanner.py            ← discovers all note folders recursively
+│   │   ├── pdf_parser.py                ← page-by-page text + image extraction
+│   │   ├── image_extractor.py           ← saves images, OCR on scanned pages
+│   │   ├── chunker.py                   ← 512-token chunks at section boundaries
+│   │   ├── embedder.py                  ← BioMedBERT text + BiomedCLIP image
+│   │   ├── parallel_ingestor.py         ← ThreadPoolExecutor: N folders in parallel
+│   │   └── state_tracker.py            ← SQLite: tracks ingested files by hash
+│   ├── store/
+│   │   ├── pgvector_store.py            ← upsert + HNSW search via pgvector
+│   │   └── schema.sql                  ← CREATE TABLE / INDEX statements
+│   ├── retrieve/
+│   │   ├── text_retriever.py            ← top-5 per folder or cross-folder
+│   │   ├── image_retriever.py           ← top-3 images
+│   │   └── fusion.py                   ← merge + re-rank
+│   ├── providers/
+│   │   ├── base_provider.py
+│   │   ├── claude_provider.py
+│   │   ├── ollama_provider.py
+│   │   └── gemini_provider.py
+│   ├── routers/
+│   │   ├── chat.py                      ← POST /chat (SSE streaming)
+│   │   ├── ingest.py                    ← POST /ingest/folder, GET /ingest/status
+│   │   └── folders.py                  ← GET /folders, POST /folders/register
+│   ├── config.py
+│   ├── main.py
+│   └── requirements.txt
+│
+├── data/
+│   ├── chest_notes/                     ← example folder 1 (300MB+)
+│   ├── neuro_notes/                     ← example folder 2 (300MB+)
+│   ├── msk_notes/                       ← example folder 3 (300MB+)
+│   ├── extracted_images/                ← auto-created per folder
+│   └── ingest_state.db                  ← SQLite ingestion tracker
+│
+├── docker-compose.yml                   ← postgres+pgvector + backend + frontend
+├── init_db.sql                          ← pgvector extension + tables setup
+├── .env.example
+└── README.md
+Features to build
+MULTI-FOLDER PARALLEL INGESTION:
+1.  Register multiple note folders via React UI or config file
+2.  parallel_ingestor.py runs each folder in its own thread simultaneously
+    → ThreadPoolExecutor(max_workers=4) — process 4 folders at once
+3.  Per-folder progress tracked in SQLite:
+    {folder_name, file_path, file_hash, status, chunks_done, total_chunks, started_at}
+4.  Resume-safe: on restart, skip files where status="done" (matched by hash)
+5.  Per-folder pgvector table: chest_text_vectors, neuro_text_vectors, etc.
+    + per-folder image table: chest_image_vectors, neuro_image_vectors, etc.
+6.  React IngestionDashboard shows per-folder live progress bars + ETA + error log
+7.  "Pause / Resume" buttons per folder in React UI
+8.  When a new folder is added later, only that folder is re-indexed
+
+LARGE-SCALE VECTOR STORAGE (pgvector):
+9.  HNSW index on all vector columns for fast approximate nearest-neighbour search
+10. Each vector row stores: embedding, chunk_text, source_file, page, section,
+    modality (text/image), image_path, folder_name, created_at
+11. Cross-folder search: UNION query across all folder tables, ranked by distance
+12. Per-folder search: query only selected folder's table
+13. Hybrid search: combine pgvector similarity + PostgreSQL full-text search (tsvector)
+    for better precision on rare medical terms
+
+RETRIEVAL + GENERATION:
+14. Question → embed as text AND image query
+15. Search selected folders or all → top-5 text + top-3 images
+16. Fuse, re-rank, deduplicate
+17. Stream answer via SSE → React renders tokens live
+18. Every answer cites: folder name + source file + page number
+19. Conversation memory: last 5 exchanges per session
+
+REACT UI (all .jsx / .js, no TypeScript):
+20. Folder Manager: list all registered folders, show size + indexed file count
+21. Folder Selector: choose which folders to search (checkboxes)
+22. Ingestion Dashboard: per-folder progress bars, ETA, pause/resume, error list
+23. Chat Panel: streaming bubbles, markdown, citation badges
+24. Source Sidebar: exact chunks + image thumbnails per answer
+25. Image Viewer: fullscreen lightbox
+26. Provider Selector: switch Claude/Ollama/Gemini live
+27. Modality Filter: text / images / both
+28. Dark / light mode
+pgvector schema
+-- Run once via init_db.sql (docker-compose runs this automatically)
+
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+-- Template: one table per subject folder (create dynamically per folder)
+-- Example for "chest_notes" folder:
+
+CREATE TABLE IF NOT EXISTS chest_text_vectors (
+  id          BIGSERIAL PRIMARY KEY,
+  embedding   vector(384),          -- BioMedBERT dimension
+  chunk_text  TEXT NOT NULL,
+  source_file TEXT NOT NULL,
+  page_num    INT,
+  section     TEXT,                 -- FINDINGS / IMPRESSION / etc.
+  folder_name TEXT NOT NULL,
+  file_hash   TEXT,
+  created_at  TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX ON chest_text_vectors
+  USING hnsw (embedding vector_cosine_ops) WITH (m=16, ef_construction=64);
+-- Full-text search index for hybrid search
+CREATE INDEX ON chest_text_vectors USING gin(to_tsvector('english', chunk_text));
+
+CREATE TABLE IF NOT EXISTS chest_image_vectors (
+  id          BIGSERIAL PRIMARY KEY,
+  embedding   vector(512),          -- BiomedCLIP dimension
+  image_path  TEXT NOT NULL,
+  source_file TEXT NOT NULL,
+  page_num    INT,
+  folder_name TEXT NOT NULL,
+  created_at  TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX ON chest_image_vectors
+  USING hnsw (embedding vector_cosine_ops) WITH (m=16, ef_construction=64);
+
+-- pgvector_store.py creates these tables dynamically per folder at ingest time
+Radiology & privacy
+- BioMedBERT + BiomedCLIP only — never generic embedding models
+- Preserve all radiology terminology in chunks — never paraphrase
+- System prompt for all providers:
+  "You are a radiology study assistant. Answer ONLY from the provided
+   context. Cite folder name + source file + page number for every claim.
+   Never provide a diagnosis. Use exact medical terminology from the notes."
+- All images stored locally in data/extracted_images/{folder_name}/
+- pgvector runs inside Docker on localhost — never exposed externally
+- .env in .gitignore — no keys committed
+- README must warn: de-identify notes before indexing
+  (remove patient names, IDs, dates of birth)
+- Disclaimer banner in React UI:
+  "For personal study only. Not a clinical diagnostic tool."
+Coding instructions
+JAVASCRIPT — strictly enforced:
+- All frontend files: .js or .jsx only — zero exceptions
+- No .ts, no .tsx, no tsconfig.json, no @types/*, no typescript in package.json
+- No TypeScript syntax: no interfaces, no type annotations, no generics,
+  no "as Type", no enum, no readonly, no optional chaining types
+- Use JSDoc /** @param */ comments for documentation
+
+GENERAL:
+- Write every single file completely — no placeholders, no TODOs
+- Python: Pydantic models for all FastAPI request/response schemas
+- SSE streaming: FastAPI StreamingResponse → React EventSource
+- Error handling: corrupt PDFs, bad images, DB connection errors,
+  disk full during extraction, API rate limits, missing API key
+- docker-compose.yml:
+    postgres service: postgres:16 + pgvector extension, port 5432
+    backend service: FastAPI, port 8000, depends_on postgres
+    frontend service: Vite dev server, port 5173
+- init_db.sql auto-runs on first postgres container start
+- README must include:
+    prerequisites, install, how to register folders,
+    how to run ingestion, how to start the app,
+    how to add a new folder later without re-indexing everything
+- After all files, print exact terminal commands to get started
+Example interactions
+Cross-folder search:
+  User: "Compare CT findings for consolidation across my chest and neuro notes"
+  AI:   "From chest_notes [Chest_CT.pdf, p.4]: right lower lobe consolidation...
+         From neuro_notes [Brain_CT_atlas.pdf, p.11]: no consolidation noted..."
+
+Folder-specific search:
+  User: [selects only "MSK" folder] "Show me knee MRI findings"
+  AI:   "Based on msk_notes [Knee_MRI_cases.pdf, p.7]..."
+
+Image query:
+  User: "Show me pleural effusion examples from my chest notes"
+  AI:   [3 thumbnails in sidebar] "Found in chest_notes [xray_atlas.pdf, pp.12,18,31]"
+
+Ingestion status:
+  React dashboard shows:
+    chest_notes   ████████████░░  78%  ETA 4 min  (312 / 400 files)
+    neuro_notes   ████████████████ 100% Done       (289 / 289 files)
+    msk_notes     ████░░░░░░░░░░░  25%  ETA 12 min (98 / 390 files)

@@ -1,0 +1,46 @@
+# Environment variables — NEVER commit real credentials
+.env
+.env.local
+.env.*.local
+
+# OS specific files
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.temp
+nul
+*/settings.local.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg
+*.egg-info/
+dist/
+build/
+.venv
+venv/
+env/
+.python-version
+
+# Project-specific data (local only — never upload)
+data/
+!data/.gitkeep
+*.db
+*.sqlite3
+
+# Node / Frontend
+node_modules/
+npm-debug.log*
+yarn-error.log*
+frontend/dist/
+frontend/.vite/
+
+# IDE
+.vscode/
+.idea/
+*.iml
