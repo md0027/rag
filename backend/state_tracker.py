@@ -169,18 +169,26 @@ class StateTracker:
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS ingestion_state (
-                        folder_name  TEXT NOT NULL,
-                        file_path    TEXT NOT NULL,
-                        file_hash    TEXT,
-                        status       TEXT NOT NULL DEFAULT 'pending',
-                        chunks_done  INT  NOT NULL DEFAULT 0,
-                        total_chunks INT  NOT NULL DEFAULT 0,
-                        started_at   TEXT,
-                        completed_at TEXT,
+                        folder_name   TEXT NOT NULL,
+                        file_path     TEXT NOT NULL,
+                        file_hash     TEXT,
+                        status        TEXT NOT NULL DEFAULT 'pending',
+                        chunks_done   INT  NOT NULL DEFAULT 0,
+                        total_chunks  INT  NOT NULL DEFAULT 0,
+                        started_at    TEXT,
+                        completed_at  TEXT,
+                        error_message TEXT,
                         UNIQUE (folder_name, file_path)
                     );
                     """
                 )
+                # Idempotent migration: add error_message to pre-existing databases.
+                try:
+                    conn.execute(
+                        "ALTER TABLE ingestion_state ADD COLUMN error_message TEXT;"
+                    )
+                except sqlite3.OperationalError:
+                    pass  # column already exists
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS registered_folders (
@@ -389,15 +397,24 @@ class StateTracker:
         finally:
             conn.close()
 
-    def set_file_error(self, folder_name: str, file_path: str) -> None:
-        """Mark a file as having encountered an ingestion error.
+    def set_file_error(
+        self,
+        folder_name: str,
+        file_path: str,
+        error_message: Optional[str] = None,
+    ) -> None:
+        """Mark a file as having encountered an ingestion error (AC-5, US_016).
 
         The ``file_hash``, ``started_at``, and ``chunks_done`` fields are
         preserved so diagnostics can identify what was attempted before failure.
+        The optional *error_message* is stored in the ``error_message`` column
+        so operators can diagnose failures without inspecting logs.
 
         Args:
             folder_name: Name of the owning folder.
             file_path: Absolute path to the source file.
+            error_message: Human-readable description of the exception that
+                caused the failure, or *None* if unavailable.
 
         Raises:
             sqlite3.DatabaseError: On any database error.
@@ -406,9 +423,89 @@ class StateTracker:
         try:
             with conn:
                 conn.execute(
-                    "UPDATE ingestion_state SET status = 'error' "
+                    "UPDATE ingestion_state "
+                    "SET status = 'error', error_message = ? "
                     "WHERE folder_name = ? AND file_path = ?;",
-                    (folder_name, file_path),
+                    (error_message, folder_name, file_path),
+                )
+        finally:
+            conn.close()
+
+    def reset_in_progress_to_pending(self, folder_name: str) -> int:
+        """Reset all ``in_progress`` files for *folder_name* to ``pending`` (AC-4, US_016).
+
+        Called once per folder at the start of each ingestion run so that
+        partial work from a previously interrupted session is re-processed
+        cleanly rather than remaining stuck in ``in_progress``.
+
+        Args:
+            folder_name: Name of the folder whose stale rows should be reset.
+
+        Returns:
+            Number of rows that were reset.
+
+        Raises:
+            sqlite3.DatabaseError: On any database error.
+        """
+        conn = self._connect()
+        try:
+            with conn:
+                cur = conn.execute(
+                    "UPDATE ingestion_state "
+                    "SET status = 'pending', started_at = NULL "
+                    "WHERE folder_name = ? AND status = 'in_progress';",
+                    (folder_name,),
+                )
+                return cur.rowcount
+        finally:
+            conn.close()
+
+    def update_total_chunks(self, folder_name: str, file_path: str, total_chunks: int) -> None:
+        """Set the expected chunk count once parsing is complete (AC-6, US_016).
+
+        Called after the parse step so that the progress snapshot reflects the
+        real expected total before embedding begins.
+
+        Args:
+            folder_name: Name of the owning folder.
+            file_path: Absolute path to the source file.
+            total_chunks: Number of text chunks produced by the parser.
+
+        Raises:
+            sqlite3.DatabaseError: On any database error.
+        """
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE ingestion_state SET total_chunks = ? "
+                    "WHERE folder_name = ? AND file_path = ?;",
+                    (total_chunks, folder_name, file_path),
+                )
+        finally:
+            conn.close()
+
+    def update_chunks_done(self, folder_name: str, file_path: str, chunks_done: int) -> None:
+        """Update the completed-chunk counter mid-ingestion (AC-6, US_016).
+
+        Called after each individual chunk is successfully stored so that the
+        progress snapshot always reflects the latest count.
+
+        Args:
+            folder_name: Name of the owning folder.
+            file_path: Absolute path to the source file.
+            chunks_done: Running count of successfully stored chunks so far.
+
+        Raises:
+            sqlite3.DatabaseError: On any database error.
+        """
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE ingestion_state SET chunks_done = ? "
+                    "WHERE folder_name = ? AND file_path = ?;",
+                    (chunks_done, folder_name, file_path),
                 )
         finally:
             conn.close()

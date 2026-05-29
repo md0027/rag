@@ -41,6 +41,24 @@ class Settings(BaseSettings):
         default="data/ingestion_state.db",
         description="Path for ingestion state SQLite database.",
     )
+    claude_model: str = Field(
+        default="claude-haiku-4-5-20251001",
+        description="Claude model identifier used by ClaudeProvider.",
+    )
+    max_output_tokens: int = Field(
+        default=8192,
+        description=(
+            "Hard ceiling on Claude response tokens (AC-4, US_023). "
+            "Values above 8192 are silently clamped to 8192 at the call site."
+        ),
+    )
+    custom_system_prompt: str | None = Field(
+        default=None,
+        description=(
+            "Override the default system prompt. Must contain all four safety guardrail "
+            "clauses; ConfigurationError is raised at startup if any clause is missing."
+        ),
+    )
     allowed_base_path: str = Field(
         default="/home",
         description="Root path allowed for folder registration (path-traversal guard).",
