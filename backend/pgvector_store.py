@@ -9,9 +9,14 @@ Design traceability:
   DR-002  image vector table schema — vector(512), image_path, source_file, …
   DR-005  SHA-256 hash-based deduplication via compute_file_hash()
   DR-006  per-folder isolation: drop two tables to remove an entire folder index
+  DR-007  HNSW indexes on all vector columns (m=16, ef_construction=64, vector_cosine_ops)
+  DR-008  GIN indexes using to_tsvector('english', chunk_text) on text vector tables
+  DR-010  dynamic DDL at ingestion time — no manual migration needed
   FR-014  dynamic per-folder table creation at ingestion time
   FR-015  upsert text vector records with full metadata
   FR-016  upsert image vector records with full metadata
+  FR-017  HNSW index creation with m=16, ef_construction=64, vector_cosine_ops
+  FR-018  GIN index creation using to_tsvector on chunk_text
   TR-004  PostgreSQL 16 with pgvector extension ≥ 0.7
 
 Security note: all DDL identifier injection uses psycopg2.sql.Identifier, which
@@ -40,6 +45,25 @@ _PGVECTOR_MIN_VERSION: tuple[int, ...] = (0, 7, 0)
 # The longest table suffix we generate is "_image_vectors" (14 chars),
 # so folder_name must fit within 63 - 14 = 49 characters.
 _FOLDER_NAME_MAX_LEN: int = 49
+
+# HNSW tuning parameters (DR-007, FR-017).  Both values are embedded into the
+# SQL template string below at module import time via an f-string so the
+# constants remain the single source of truth for these numbers.
+_HNSW_M: int = 16
+_HNSW_EF_CONSTRUCTION: int = 64
+
+# SQL DDL templates for index creation.
+# Dynamic parts ({idx}, {tbl}) are replaced by psycopg2.sql.Identifier at
+# runtime — all other content is fixed and not user-controlled.
+_SQL_HNSW: str = (
+    f"CREATE INDEX IF NOT EXISTS {{idx}} ON {{tbl}} "
+    f"USING hnsw (embedding vector_cosine_ops) "
+    f"WITH (m={_HNSW_M}, ef_construction={_HNSW_EF_CONSTRUCTION});"
+)
+_SQL_GIN: str = (
+    "CREATE INDEX IF NOT EXISTS {idx} ON {tbl} "
+    "USING gin (to_tsvector('english', chunk_text));"
+)
 
 
 @dataclass
@@ -620,3 +644,85 @@ class PgVectorStore:
         finally:
             conn.close()
 
+    def create_indexes(self, folder_name: str) -> None:
+        """Create HNSW and GIN indexes for a folder's vector tables (FR-017, FR-018).
+
+        Executes three DDL statements inside a single transaction (DR-010):
+
+        1. **HNSW on** ``{safe_name}_text_vectors.embedding`` — approximate
+           nearest-neighbour cosine similarity search (DR-007, AC-1).
+        2. **HNSW on** ``{safe_name}_image_vectors.embedding`` — same parameters
+           applied to the image embedding column (DR-007, AC-2).
+        3. **GIN on** ``{safe_name}_text_vectors.chunk_text`` — full-text search
+           using ``to_tsvector('english', chunk_text)`` for hybrid retrieval
+           (DR-008, AC-3).
+
+        All statements use ``CREATE INDEX IF NOT EXISTS`` so the method is
+        idempotent — calling it on a folder whose indexes already exist is a
+        no-op (AC-4).  If any statement fails (e.g., mid-way connection drop),
+        the whole transaction is rolled back and no partial indexes are left
+        behind.
+
+        Index name convention (all ≤ 62 characters when safe_name ≤ 49 chars):
+
+        * ``{safe_name}_text_emb_idx`` — text HNSW
+        * ``{safe_name}_img_emb_idx``  — image HNSW
+        * ``{safe_name}_text_gin_idx`` — text GIN
+
+        Args:
+            folder_name: Raw folder name.  Sanitized via ``sanitize_folder_name``
+                before use as an identifier.
+
+        Raises:
+            FolderNameError: If *folder_name* cannot be sanitized.
+            psycopg2.Error: On any database error (connection rolled back).
+        """
+        safe_name = sanitize_folder_name(folder_name)
+        text_table = f"{safe_name}_text_vectors"
+        image_table = f"{safe_name}_image_vectors"
+
+        # Index names: longest suffix is 13 chars → max total 49+13 = 62 ≤ 63
+        text_hnsw_idx = f"{safe_name}_text_emb_idx"
+        img_hnsw_idx = f"{safe_name}_img_emb_idx"
+        text_gin_idx = f"{safe_name}_text_gin_idx"
+
+        conn = self._connect()
+        try:
+            conn.autocommit = False
+
+            with conn.cursor() as cur:
+                # HNSW on text embeddings (AC-1)
+                cur.execute(
+                    sql.SQL(_SQL_HNSW).format(
+                        idx=sql.Identifier(text_hnsw_idx),
+                        tbl=sql.Identifier(text_table),
+                    )
+                )
+                # HNSW on image embeddings (AC-2)
+                cur.execute(
+                    sql.SQL(_SQL_HNSW).format(
+                        idx=sql.Identifier(img_hnsw_idx),
+                        tbl=sql.Identifier(image_table),
+                    )
+                )
+                # GIN on chunk_text for hybrid full-text search (AC-3)
+                cur.execute(
+                    sql.SQL(_SQL_GIN).format(
+                        idx=sql.Identifier(text_gin_idx),
+                        tbl=sql.Identifier(text_table),
+                    )
+                )
+
+            conn.commit()
+            logger.info(
+                "Indexes created for folder %r: %s, %s, %s",
+                folder_name,
+                text_hnsw_idx,
+                img_hnsw_idx,
+                text_gin_idx,
+            )
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
