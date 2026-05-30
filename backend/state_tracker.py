@@ -541,3 +541,53 @@ class StateTracker:
             return [dict(row) for row in cur.fetchall()]
         finally:
             conn.close()
+
+    def get_ingestion_summary(self, folder_name: str) -> dict:
+        """Return per-folder file counts and recent errors from ingestion_state (US_035 AC-3).
+
+        Aggregates ``ingestion_state`` rows for *folder_name* to produce the
+        counters and error list consumed by ``GET /ingest/status``.  The query
+        uses a single GROUP BY pass for counts and a separate LIMIT 10 query
+        for error details, keeping both queries lightweight.
+
+        Args:
+            folder_name: Name of the folder to summarise.
+
+        Returns:
+            Dict with keys:
+                ``files_done``   — count of rows with ``status='done'``.
+                ``files_total``  — total rows for the folder.
+                ``error_count``  — count of rows with ``status='error'``.
+                ``errors``       — list of up to 10 ``{file, message}`` dicts,
+                                   most recent first.
+        """
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM ingestion_state "
+                "WHERE folder_name = ? GROUP BY status;",
+                (folder_name,),
+            )
+            counts: dict[str, int] = {row["status"]: row["cnt"] for row in cur.fetchall()}
+            files_done = counts.get("done", 0)
+            files_total = sum(counts.values())
+            error_count = counts.get("error", 0)
+
+            cur2 = conn.execute(
+                "SELECT file_path, error_message FROM ingestion_state "
+                "WHERE folder_name = ? AND status = 'error' "
+                "ORDER BY ROWID DESC LIMIT 10;",
+                (folder_name,),
+            )
+            errors = [
+                {"file": row["file_path"], "message": row["error_message"] or ""}
+                for row in cur2.fetchall()
+            ]
+            return {
+                "files_done": files_done,
+                "files_total": files_total,
+                "error_count": error_count,
+                "errors": errors,
+            }
+        finally:
+            conn.close()

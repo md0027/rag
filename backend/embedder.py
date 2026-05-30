@@ -21,6 +21,7 @@ Design traceability:
 """
 
 import logging
+import os
 from typing import List, Optional
 
 import numpy as np
@@ -38,6 +39,68 @@ _IMAGE_MODEL_NAME: str = (
 
 _TEXT_DIM: int = 384
 _IMAGE_DIM: int = 512
+
+# ---------------------------------------------------------------------------
+# Biomedical model allow-lists (AC-1, AC-2, AC-6 — US_039)
+# ---------------------------------------------------------------------------
+# These frozensets are the ONLY authoritative source of permitted embedding
+# models. They are intentionally hardcoded (not in .env) so that no
+# environment variable can bypass the constraint. Adding a new model requires
+# a code change and PR review (OWASP A05 — Security Misconfiguration).
+
+_ALLOWED_TEXT_MODELS: frozenset = frozenset(
+    {"pritamdeka/S-PubMedBert-MS-MARCO"}
+)
+_ALLOWED_IMAGE_MODELS: frozenset = frozenset(
+    {"hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224"}
+)
+
+
+def _validate_text_model(name: str) -> str:
+    """Validate *name* against the biomedical text model allow-list (AC-1, AC-3).
+
+    Strips leading/trailing whitespace before lookup to prevent trivial bypass
+    via whitespace-padded env var values (AC edge case).
+
+    Args:
+        name: Model name string sourced from config / environment.
+
+    Returns:
+        The stripped model name when valid.
+
+    Raises:
+        ValueError: When *name* is not in :data:`_ALLOWED_TEXT_MODELS`.
+    """
+    name = name.strip()
+    if name not in _ALLOWED_TEXT_MODELS:
+        raise ValueError(
+            f"Invalid text embedding model '{name}'. "
+            "Only biomedical-tuned models are permitted. See config.py."
+        )
+    return name
+
+
+def _validate_image_model(name: str) -> str:
+    """Validate *name* against the BiomedCLIP image model allow-list (AC-2).
+
+    Strips leading/trailing whitespace before lookup (edge case).
+
+    Args:
+        name: Model name string sourced from config / environment.
+
+    Returns:
+        The stripped model name when valid.
+
+    Raises:
+        ValueError: When *name* is not in :data:`_ALLOWED_IMAGE_MODELS`.
+    """
+    name = name.strip()
+    if name not in _ALLOWED_IMAGE_MODELS:
+        raise ValueError(
+            f"Invalid image embedding model '{name}'. "
+            "Only BiomedCLIP is permitted."
+        )
+    return name
 
 # ---------------------------------------------------------------------------
 # Module-level singletons (populated on first call)
@@ -65,11 +128,14 @@ def _get_device() -> str:
 def _get_text_model():
     """Lazy-load and return the BioMedBERT SentenceTransformer singleton (AC-6).
 
+    Reads the model name from ``config.get_settings().text_embedding_model`` and
+    validates it against :data:`_ALLOWED_TEXT_MODELS` before loading (AC-1, AC-3).
     Catches ``torch.cuda.OutOfMemoryError`` on the first load attempt and
     automatically retries on CPU (edge case — CUDA present but VRAM
     insufficient).
 
     Raises:
+        ValueError: When the configured model name is not in the biomedical allow-list.
         OSError: When the model weights cannot be downloaded.
     """
     global _text_model
@@ -79,27 +145,35 @@ def _get_text_model():
     from sentence_transformers import SentenceTransformer  # noqa: PLC0415
     import torch  # noqa: PLC0415
 
+    # Read model name from env var (TEXT_EMBEDDING_MODEL) with a safe default.
+    # Validated against the hardcoded frozenset — no env var can expand it (AC-6).
+    model_name = _validate_text_model(
+        os.environ.get("TEXT_EMBEDDING_MODEL", _TEXT_MODEL_NAME)
+    )
     device = _get_device()
-    logger.info("Loading text model %s on %s.", _TEXT_MODEL_NAME, device)
+    logger.info("Loading text model %s on %s.", model_name, device)
     try:
-        _text_model = SentenceTransformer(_TEXT_MODEL_NAME, device=device)
+        _text_model = SentenceTransformer(model_name, device=device)
     except torch.cuda.OutOfMemoryError:
         logger.warning(
-            "CUDA out of memory loading %s; retrying on CPU.", _TEXT_MODEL_NAME
+            "CUDA out of memory loading %s; retrying on CPU.", model_name
         )
-        _text_model = SentenceTransformer(_TEXT_MODEL_NAME, device="cpu")
+        _text_model = SentenceTransformer(model_name, device="cpu")
     return _text_model
 
 
 def _get_image_model():
     """Lazy-load and return the BiomedCLIP open_clip model singleton (AC-6).
 
+    Reads the model name from ``config.get_settings().image_embedding_model`` and
+    validates it against :data:`_ALLOWED_IMAGE_MODELS` before loading (AC-2).
     Returns a ``(model, preprocess)`` tuple.  The model is set to eval mode
     after loading to disable dropout and batch-norm in training mode.
 
     Catches ``torch.cuda.OutOfMemoryError`` and retries on CPU (edge case).
 
     Raises:
+        ValueError: When the configured model name is not in the image allow-list.
         OSError: When the model weights cannot be downloaded.
     """
     global _image_model, _image_preprocess
@@ -109,18 +183,23 @@ def _get_image_model():
     import open_clip  # noqa: PLC0415
     import torch  # noqa: PLC0415
 
+    # Read model name from env var (IMAGE_EMBEDDING_MODEL) with a safe default.
+    # Validated against the hardcoded frozenset — no env var can expand it (AC-6).
+    model_name = _validate_image_model(
+        os.environ.get("IMAGE_EMBEDDING_MODEL", _IMAGE_MODEL_NAME)
+    )
     device = _get_device()
-    logger.info("Loading image model %s on %s.", _IMAGE_MODEL_NAME, device)
+    logger.info("Loading image model %s on %s.", model_name, device)
     try:
         _image_model, _image_preprocess = open_clip.create_model_from_pretrained(
-            _IMAGE_MODEL_NAME, device=device
+            model_name, device=device
         )
     except torch.cuda.OutOfMemoryError:
         logger.warning(
-            "CUDA out of memory loading %s; retrying on CPU.", _IMAGE_MODEL_NAME
+            "CUDA out of memory loading %s; retrying on CPU.", model_name
         )
         _image_model, _image_preprocess = open_clip.create_model_from_pretrained(
-            _IMAGE_MODEL_NAME, device="cpu"
+            model_name, device="cpu"
         )
     _image_model.eval()
     return _image_model, _image_preprocess
@@ -215,3 +294,46 @@ def embed_images(image_paths: List[str]) -> np.ndarray:
         features = features / features.norm(dim=-1, keepdim=True)  # L2-normalise (AC-5)
 
     return features.cpu().numpy().astype(np.float32)
+
+
+def embed_text_for_image_search(text: str) -> np.ndarray:
+    """Encode a text query into a 512-dim BiomedCLIP vector for image retrieval (FR-009, TR-006).
+
+    BiomedCLIP is a CLIP-based model whose text and image encoders share a
+    512-dimensional latent space.  Encoding the user's query with the CLIP text
+    encoder produces a vector that can be directly compared against the
+    image embeddings stored in ``{folder}_image_vectors`` tables via cosine
+    similarity (cross-modal retrieval).
+
+    This is distinct from :func:`embed_texts`, which uses the BioMedBERT text
+    model to produce 384-dim vectors for *text chunk* retrieval only.
+
+    Args:
+        text: User query string.  Empty strings are not permitted and will
+            raise ``ValueError``.
+
+    Returns:
+        ``np.ndarray`` of shape ``(512,)`` with ``float32`` dtype; L2-normalised
+        to a unit vector matching the image vector index (AC-5).
+
+    Raises:
+        ValueError: If *text* is empty.
+        OSError: When the BiomedCLIP model weights cannot be downloaded.
+    """
+    if not text:
+        raise ValueError("text must not be empty for image search embedding.")
+
+    import open_clip  # noqa: PLC0415
+    import torch  # noqa: PLC0415
+
+    model, _ = _get_image_model()
+    device = next(model.parameters()).device
+
+    tokenizer = open_clip.get_tokenizer(_IMAGE_MODEL_NAME)
+    tokens = tokenizer([text]).to(device)
+
+    with torch.no_grad():
+        features = model.encode_text(tokens)
+        features = features / features.norm(dim=-1, keepdim=True)  # L2-normalise
+
+    return features.cpu().numpy().astype(np.float32)[0]

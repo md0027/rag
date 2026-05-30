@@ -45,10 +45,13 @@ _SECTION_HEADERS: frozenset = frozenset(
 )
 
 # Compiled regex for section header detection in chunk text (used by
-# _detect_section and _find_section_starts).  Case-insensitive so that
-# "Findings:", "FINDINGS", and "findings" all match (edge case).
+# _detect_section and _find_section_starts).  Requires a colon (optionally
+# preceded by whitespace) after the header keyword so that headers like
+# "IMPRESSION:" or "FINDINGS :" are matched but incidental uses of the
+# same words as common nouns (e.g., "a good impression") are not (AC-4 edge
+# case — mid-paragraph detection without false positives).
 _SECTION_PATTERN: re.Pattern = re.compile(
-    r"\b(FINDINGS|IMPRESSION|TECHNIQUE|HISTORY|CONCLUSION)\b",
+    r"\b(FINDINGS|IMPRESSION|TECHNIQUE|HISTORY|CONCLUSION)\s*:",
     re.IGNORECASE,
 )
 

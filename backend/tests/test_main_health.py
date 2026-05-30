@@ -67,10 +67,10 @@ async def test_health_content_type_json(client_with_key):
 # ── TC-003 ────────────────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_missing_api_key_warns_not_raises(client_without_key):
-    """TC-003: Missing ANTHROPIC_API_KEY logs a warning; health endpoint still returns 200."""
-    # If startup_event raised an exception the AsyncClient construction would fail.
-    # Reaching this assertion confirms no exception was raised.
+async def test_missing_api_key_health_still_reachable(client_without_key):
+    """TC-003: httpx ASGITransport does not trigger lifespan events, so GET /health
+    is still reachable even without ANTHROPIC_API_KEY. The startup ValueError is
+    tested directly via startup_event() in test_api_key_security.py (US_038 AC-5)."""
     response = await client_without_key.get("/health")
     assert response.status_code == 200
 

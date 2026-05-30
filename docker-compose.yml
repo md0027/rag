@@ -36,6 +36,11 @@ services:
     restart: unless-stopped
     ports:
       - "8000:8000"
+    # US_038 AC edge case: run as non-root user to restrict /proc/<pid>/environ
+    # visibility; no-new-privileges prevents privilege escalation inside container.
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
     environment:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
       DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@postgres:5432/radiology_rag}

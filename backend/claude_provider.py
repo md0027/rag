@@ -11,11 +11,13 @@ import base64
 import io
 import logging
 import os
+import time
 from typing import Optional
 
 import anthropic
 from PIL import Image
 
+from audit_logger import write_audit_entry
 from base_provider import BaseProvider
 from circuit_breaker import get_circuit_breaker
 from config import get_settings
@@ -100,6 +102,10 @@ def _sse_token(text: str) -> str:
     return f"data: {text.replace(chr(10), chr(92) + 'n')}\n\n"
 
 
+_LATENCY_GENERATION_THRESHOLD_MS = 5_000   # AIR-Q02: p95 generation < 5 s
+_LATENCY_FIRST_TOKEN_THRESHOLD_MS = 3_000   # NFR-001: first token < 3 s
+
+
 class ClaudeProvider(BaseProvider):
     """Concrete provider that calls Claude via the Anthropic SDK with vision support."""
 
@@ -116,6 +122,30 @@ class ClaudeProvider(BaseProvider):
     def supports_vision(self) -> bool:
         """ClaudeProvider always supports vision (image content blocks)."""
         return True
+
+    # ------------------------------------------------------------------
+    # Caching assertion (AC-1, US_024)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _assert_caching_enabled(system_blocks: list[dict]) -> None:
+        """Raise ConfigurationError if any system block lacks cache_control.
+
+        Called immediately before every API call to guarantee prompt caching
+        is always active and prevent unexpected token cost increases.
+
+        Args:
+            system_blocks: The assembled system prompt content-block list.
+
+        Raises:
+            ConfigurationError: If any block is missing
+                ``"cache_control": {"type": "ephemeral"}``.
+        """
+        for block in system_blocks:
+            if block.get("cache_control") != {"type": "ephemeral"}:
+                raise ConfigurationError(
+                    "Prompt caching not configured: system prompt block missing cache_control"
+                )
 
     def generate(
         self,
@@ -145,7 +175,10 @@ class ClaudeProvider(BaseProvider):
             {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
         ]
 
-        # AC-4: prepend session history when session_id is provided
+        # AC-1 (US_024): assert caching is configured before dispatching
+        self._assert_caching_enabled(system_block)
+
+        # AC-4 (US_020): prepend session history when session_id is provided
         if session_id is not None:
             history = get_session_history(session_id)
             full_messages = history + messages
@@ -153,17 +186,51 @@ class ClaudeProvider(BaseProvider):
             full_messages = messages
 
         max_tokens = min(get_settings().max_output_tokens, 8192)
-        response = get_circuit_breaker().call(
-            lambda: self._client.messages.create(
-                model=self._model,
-                max_tokens=max_tokens,
-                system=system_block,
-                messages=full_messages,
+        t0 = time.monotonic()
+        try:
+            response = get_circuit_breaker().call(
+                lambda: self._client.messages.create(
+                    model=self._model,
+                    max_tokens=max_tokens,
+                    system=system_block,
+                    messages=full_messages,
+                )
             )
+        except Exception:
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            write_audit_entry(
+                session_id=session_id or "",
+                model=self._model,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                latency_ms=latency_ms,
+                status="error",
+            )
+            raise
+
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        if latency_ms > _LATENCY_GENERATION_THRESHOLD_MS:
+            logger.warning(
+                "AI generation latency %dms exceeded p95 threshold of %dms",
+                latency_ms,
+                _LATENCY_GENERATION_THRESHOLD_MS,
+            )
+
+        usage = response.usage
+        write_audit_entry(
+            session_id=session_id or "",
+            model=self._model,
+            prompt_tokens=usage.input_tokens,
+            completion_tokens=usage.output_tokens,
+            total_tokens=usage.input_tokens + usage.output_tokens,
+            latency_ms=latency_ms,
+            status="success",
         )
+
         response_text = response.content[0].text
 
-        # AC-5: store the new exchange in session memory
+        # AC-5 (US_020): store the new exchange in session memory
         if session_id is not None and messages:
             user_msg = messages[-1]
             assistant_msg = {"role": "assistant", "content": response_text}
@@ -197,6 +264,9 @@ class ClaudeProvider(BaseProvider):
             {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
         ]
 
+        # AC-1 (US_024): assert caching is configured before dispatching
+        self._assert_caching_enabled(system_block)
+
         if session_id is not None:
             history = get_session_history(session_id)
             full_messages = history + messages
@@ -205,7 +275,7 @@ class ClaudeProvider(BaseProvider):
 
         from fastapi import HTTPException  # local import to avoid circular dependency
 
-        # AC-6: check circuit state before touching the API; raises HTTPException(503) if OPEN
+        # AC-6 (US_023): check circuit state before touching the API
         breaker = get_circuit_breaker()
         try:
             breaker.check_or_raise()
@@ -217,6 +287,9 @@ class ClaudeProvider(BaseProvider):
 
         max_tokens = min(get_settings().max_output_tokens, 8192)
         accumulated: list[str] = []
+        t0 = time.monotonic()
+        first_token_logged = False
+        _final_message = None
         try:
             async with self._async_client.messages.stream(
                 model=self._model,
@@ -225,10 +298,52 @@ class ClaudeProvider(BaseProvider):
                 messages=full_messages,
             ) as stream_ctx:
                 async for text in stream_ctx.text_stream:
+                    # AC-5 (US_024): first-token latency warning
+                    if not first_token_logged:
+                        first_token_ms = int((time.monotonic() - t0) * 1000)
+                        if first_token_ms > _LATENCY_FIRST_TOKEN_THRESHOLD_MS:
+                            logger.warning(
+                                "End-to-end first-token latency %dms exceeded NFR-001 threshold of %dms",
+                                first_token_ms,
+                                _LATENCY_FIRST_TOKEN_THRESHOLD_MS,
+                            )
+                        first_token_logged = True
                     accumulated.append(text)
                     yield _sse_token(text)
 
-            # Clean completion — record success and emit [DONE]
+                # Capture usage before context closes (must be inside async with)
+                try:
+                    _final_message = await stream_ctx.get_final_message()
+                except Exception:
+                    pass  # token counts unavailable — logged below
+
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            if latency_ms > _LATENCY_GENERATION_THRESHOLD_MS:
+                logger.warning(
+                    "AI generation latency %dms exceeded p95 threshold of %dms",
+                    latency_ms,
+                    _LATENCY_GENERATION_THRESHOLD_MS,
+                )
+
+            if _final_message is not None:
+                usage = _final_message.usage
+                prompt_tokens = usage.input_tokens
+                completion_tokens = usage.output_tokens
+            else:
+                logger.warning("Token counts unavailable for audit entry; defaulting to 0")
+                prompt_tokens = completion_tokens = 0
+
+            write_audit_entry(
+                session_id=session_id or "",
+                model=self._model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=prompt_tokens + completion_tokens,
+                latency_ms=latency_ms,
+                status="success",
+            )
+
+            # Clean completion — record circuit breaker success and emit [DONE]
             breaker.record_success()
             yield "data: [DONE]\n\n"
 
@@ -242,7 +357,16 @@ class ClaudeProvider(BaseProvider):
         except GeneratorExit:
             return  # client disconnected — close cleanly, no error logged
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
-            # Qualifying API failure — update circuit breaker then surface as SSE error
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            write_audit_entry(
+                session_id=session_id or "",
+                model=self._model,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                latency_ms=latency_ms,
+                status="error",
+            )
             breaker.record_failure(exc)
             logger.error(
                 "Streaming generation failed (status=%s): %s",
@@ -252,6 +376,16 @@ class ClaudeProvider(BaseProvider):
             )
             yield 'data: {"error": "Generation failed"}\n\n'
         except Exception as exc:
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            write_audit_entry(
+                session_id=session_id or "",
+                model=self._model,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                latency_ms=latency_ms,
+                status="error",
+            )
             logger.error(
                 "Streaming generation failed (status=%s): %s",
                 getattr(exc, "status_code", "N/A"),

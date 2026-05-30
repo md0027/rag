@@ -4,6 +4,19 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Radiology RAG</title>
+    <!-- FOUC prevention: apply dark class before React renders (US_033 AC-5) -->
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('theme');
+          if (t === 'dark' || (!t && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+            document.documentElement.classList.add('dark');
+          }
+        } catch (_) {
+          // localStorage unavailable — default to light mode
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

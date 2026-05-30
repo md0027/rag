@@ -179,14 +179,14 @@ class TestOverlap:
 
 class TestSectionDetection:
     def test_tc008_section_header_detected_in_chunk_section(self):
-        """TC-008: Chunk containing FINDINGS reports section='FINDINGS' (AC-6)."""
-        text = "FINDINGS normal chest X-ray no acute pathology identified."
+        """TC-008: Chunk containing 'FINDINGS:' reports section='FINDINGS' (AC-6)."""
+        text = "FINDINGS: normal chest X-ray no acute pathology identified."
         chunks = chunk_text(text, max_tokens=50)
         assert chunks[0].section == "FINDINGS"
 
     def test_tc008_impression_header_detected(self):
-        """TC-008: IMPRESSION header is also recognised."""
-        text = "IMPRESSION no acute cardiopulmonary process."
+        """TC-008: 'IMPRESSION:' header is also recognised."""
+        text = "IMPRESSION: no acute cardiopulmonary process."
         chunks = chunk_text(text, max_tokens=50)
         assert chunks[0].section == "IMPRESSION"
 
